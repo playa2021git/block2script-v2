@@ -1,5 +1,47 @@
 import {attachMore} from './more.js';
 
+// Scratch and PoseNet share a video element but draw on separate clocks.
+// Check the existing preview from the layout timer, without opening another stream.
+function monitorPreview(runtime,button) {
+    let last, checkAt = 0;
+    function check(manual=false) {
+        const now = performance.now();
+        if (!manual && now < checkAt) return;
+        checkAt = now + 750;
+        const io = runtime.ioDevices.video;
+        const provider = io?.provider;
+        const video = provider?.video;
+        if (document.hidden || !provider?.videoReady || !video || video.paused ||
+            video.readyState < 2 || !io._renderPreviewFrame || io._forceTransparentPreview || io._ghost >= 100) {
+            button.hidden = true;
+            last = null;
+            return;
+        }
+        button.hidden = false;
+        const workspace = provider._workspace?.find(item=>item.dimensions[0]===480 &&
+            item.dimensions[1]===360 && item.mirror===Boolean(io.mirror ?? provider.mirror));
+        const current = {video,time:video.currentTime,timer:io._renderPreviewTimeout,stamp:workspace?.lastUpdate};
+        const previous = last;
+        last = current;
+        if (!manual && (previous?.video !== video || current.time <= previous.time)) return;
+        const stale = workspace && current.stamp === previous?.stamp;
+        if (!manual && current.timer !== previous.timer && !stale) return;
+
+        // The provider uses wall-clock timestamps, which can outlive a clock correction.
+        if (manual && workspace) {
+            // Recreate only the scratch canvas used to copy the live video.
+            provider._workspace.splice(provider._workspace.indexOf(workspace),1);
+        } else if (stale) {
+            workspace.lastUpdate = 0;
+            workspace.cacheData = {};
+        }
+        // The VM callback cancels its previous timeout before scheduling the next.
+        io._renderPreviewFrame();
+    }
+    button.onclick = ()=>check(true);
+    return check;
+}
+
 export function setupLayouts(native) {
     const {vm} = native;
     const $ = selector => document.querySelector(selector);
@@ -17,6 +59,7 @@ export function setupLayouts(native) {
       <button id="palette" hidden>ブロック選択</button>
       <button id="compact" hidden>基板</button>
       <button id="link" hidden></button>
+      <button id="refresh-video" hidden title="カメラの接続とプログラムを保ったまま映像を更新">映像を更新</button>
       <dialog id="layouts"><h2>学習画面を選択</h2><div></div>
       <form method="dialog"><button>閉じる</button></form></dialog>
       <dialog id="connection"><h2>micro:bit の接続先</h2>
@@ -375,8 +418,10 @@ export function setupLayouts(native) {
     try { saved = Number(localStorage.getItem('b2s.v2.view')) || 1; } catch {}
     layout([1,2,3,4].includes(saved) ? saved : 1);
     let targets;
+    const checkPreview = monitorPreview(vm.runtime,$('#refresh-video'));
     function refreshBoard() {
         if (!controls.isConnected) return clearInterval(timer);
+        checkPreview();
         const device = vm.runtime.peripheralExtensions.microbitMore;
         if (!$('#sprite').hidden && vm.editingTarget) {
             const list = vm.runtime.targets.filter(t=>t.isOriginal).map(t=>[t.getName(),t.id]);
